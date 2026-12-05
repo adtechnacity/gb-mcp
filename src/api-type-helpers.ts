@@ -99,6 +99,20 @@ export type ListDataSourcesResponse =
   Paths["/data-sources"]["get"]["responses"][200]["content"]["application/json"];
 export type GetDataSourceResponse =
   Paths["/data-sources/{id}"]["get"]["responses"][200]["content"]["application/json"];
+// POST /data-sources and POST /data-sources/{id} answer 200 with the same
+// `{ dataSource }` shape as GET. They are missing from api-types.d.ts, which
+// predates them (regenerating it needs the spec's /v1 path-prefix migration).
+export type WriteDataSourceResponse = GetDataSourceResponse;
+
+// 202 answer of a write the organization holds for a person to approve.
+// Hand-typed for the same reason as WriteDataSourceResponse.
+export interface ConfirmationHeldResponse {
+  confirmation: {
+    id: string;
+    status: "pending" | "running" | "completed" | "rejected" | "expired";
+  };
+  message: string;
+}
 
 // ─── Experiment mutations ───────────────────────────────────────────
 export type UpdateExperimentResponse =

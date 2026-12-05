@@ -24,6 +24,8 @@ import type {
   GetStaleFeatureResponse,
   ListDataSourcesResponse,
   GetDataSourceResponse,
+  WriteDataSourceResponse,
+  ConfirmationHeldResponse,
 } from "./api-type-helpers.js";
 
 // Helper to resolve a metric ID to a display name using an optional lookup
@@ -68,7 +70,7 @@ export function formatProjects(data: ListProjectsResponse): string {
 // ─── Data Sources ───────────────────────────────────────────────────
 
 const DATA_SOURCE_CONNECTION_NOTE =
-  "Connection settings (host, credentials) are never exposed by the API — manage those in the GrowthBook UI (Settings → Data Sources).";
+  "Connection settings (host, credentials) are write-only: create_data_source sets them once, the API never returns them, and changing them later is done in the GrowthBook UI (Settings → Data Sources).";
 
 // Fenced SQL block whose fence is always longer than any backtick run in
 // the SQL itself, so warehouse-authored SQL can't break out of the fence.
@@ -85,7 +87,7 @@ export function formatDataSources(data: ListDataSourcesResponse): string {
     if (data.total) {
       return `No data sources in this page (the organization has ${data.total}). Retry with a smaller offset.`;
     }
-    return "No data sources found. Data sources are configured in the GrowthBook UI (Settings → Data Sources).";
+    return "No data sources found. Create a Postgres one with create_data_source; other warehouse types are set up in the GrowthBook UI (Settings → Data Sources).";
   }
 
   const lines = dataSources.map((ds) => {
@@ -162,6 +164,40 @@ export function formatDataSourceDetail(data: GetDataSourceResponse): string {
 
   lines.push("", `Note: ${DATA_SOURCE_CONNECTION_NOTE}`);
 
+  return lines.join("\n");
+}
+
+export function formatDataSourceWritten(
+  data: WriteDataSourceResponse,
+  verb: "created" | "updated",
+): string {
+  const lines = [`Data source ${verb}.`, "", formatDataSourceDetail(data)];
+  if (verb === "created" && data.dataSource?.id) {
+    lines.push(
+      "",
+      `Next: build metrics on it with create_fact_table (datasourceId \`${data.dataSource.id}\`).`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatConfirmationHeld(
+  held: ConfirmationHeldResponse,
+  what: string,
+  location: string | null,
+  retryAfter: string | null,
+): string {
+  const lines = [
+    `**Held for approval:** ${what} has not been applied yet.`,
+    held.message,
+    `Confirmation: \`${held.confirmation?.id}\` (status: ${held.confirmation?.status})`,
+    "A person must approve it in GrowthBook before it takes effect. Do not resend this request: that would queue a second change.",
+  ];
+  if (location) {
+    lines.push(
+      `Poll \`${location}\`${retryAfter ? ` (retry after ${retryAfter}s)` : ""} to see when it completes.`,
+    );
+  }
   return lines.join("\n");
 }
 
