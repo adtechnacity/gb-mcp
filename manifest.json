@@ -208,7 +208,7 @@
     },
     {
       "name": "create_data_source",
-      "description": "Create a Postgres data source with its identifier types and assignment queries. GrowthBook tests the connection and queries before saving."
+      "description": "Create a Postgres data source with its identifier types and assignment queries. GrowthBook tests the connection before saving; a query that fails validation is still saved, and the result shows its error."
     },
     {
       "name": "update_data_source",
