@@ -573,6 +573,9 @@ describe("scrubSecrets", () => {
       "50%4aoff@Sale 2024 é",
       "%41%42%2F%e9%zz%%",
       'Kx9%2Fmq"L7<pR4@z',
+      "Tr0ub%4d or/3", // reads as 11 characters
+      "Kx9/mQ2%4f<vL",
+      "Pässw%40rd/1",
     ]) {
       const out = scrubSecrets(`connect failed: ${withUserinfo(pw)}`, [pw]);
       expect(out, pw).toBe(
@@ -586,7 +589,17 @@ describe("scrubSecrets", () => {
         expect(scrubSecrets(new URL(url).href, [pw]), url).toMatch(
           /^postgres:\/\/db\.example\.com\/neondb[?#].*\[redacted\]$/,
         );
+      const path = new URL("https://h/");
+      path.pathname = pw;
+      expect(scrubSecrets(path.href, [pw]), pw).toBe("https://h/[redacted]");
     }
+    // A URL parser strips the trailing space the password ends with.
+    const spaced = "Pässw%C3%B6rd-2024 ";
+    expect(
+      scrubSecrets(new URL(`postgres://h/db?password=${spaced}`).href, [
+        spaced,
+      ]),
+    ).toBe("postgres://h/db?password=[redacted]");
   });
 
   it("redacts only the escapes of the secret inside a percent-encoded message", async () => {

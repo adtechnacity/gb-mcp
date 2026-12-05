@@ -456,36 +456,37 @@ function addKeyFragments(
   flush();
 }
 
-/** The secret as a WHATWG URL password: a literal %XX in it stays raw. */
-function asUrlPassword(secret: string): string {
-  const url = new URL("postgres://h");
-  url.password = secret;
-  return url.password;
-}
-
-/** The forms of a secret that the decoded views can't produce from an echo. */
-function literalForms(secret: string): string[] {
+/**
+ * The forms of a secret that the decoded views can't produce from an echo,
+ * each with how many characters of the original text a match must span.
+ */
+function literalForms(secret: string): Array<[string, number]> {
   const lf = secret.replace(/\r\n/g, "\n");
   const crlf = lf.replace(/\n/g, "\r\n");
   const swapQuote = (quote: string, by: string) => secret.split(quote).join(by);
-  // Its own %XX left raw by an encoder (WHATWG URLs do anywhere in a URL), as
-  // the percent views read it; unless that's too short to be told from other text.
-  const percentRead = decode(rawView(secret), PERCENT).text;
-  const minLength = Math.min(MIN_SECRET_LENGTH, secret.trim().length);
-  return [
+  const forms: Array<[string, number]> = [
     ...[secret, lf, crlf].flatMap((s) => [s, s.trim()]),
-    percentRead.trim().length >= minLength ? percentRead : "",
-    asUrlPassword(secret),
     escape(secret), // Latin-1 characters as %XX, which the percent views read as UTF-8
     swapQuote("'", "''"), // SQL literals, YAML single-quoted strings
     swapQuote('"', '""'), // CSV, SQL identifiers
     swapQuote("'", `'\\''`), // POSIX shell single quotes
     swapQuote("'", `'"'"'`),
-  ].filter(Boolean);
+  ].map((form) => [form, 0]);
+  // Its own %XX, left raw by an encoder (WHATWG URLs do, anywhere in a URL), as
+  // the percent views read it. Read this way, "%41%41%41%41" is just "AAAA":
+  // when that's shorter than a secret may be, a match counts only if it spans
+  // more of the original text than its own length, as a raw %XX in an echo does.
+  const percentRead = decode(rawView(secret), PERCENT).text;
+  const minLength = Math.min(MIN_SECRET_LENGTH, secret.trim().length);
+  for (const form of [percentRead, percentRead.trim()])
+    forms.push([form, form.trim().length < minLength ? form.length + 1 : 0]);
+  return forms.filter(([form]) => form);
 }
 
 function redact(text: string, secrets: string[]): string {
-  const literals = new Set(secrets.flatMap(literalForms));
+  const literals = new Map<string, number>();
+  for (const [form, minSpan] of secrets.flatMap(literalForms))
+    literals.set(form, Math.min(minSpan, literals.get(form) ?? minSpan));
   const fragments = new Set<string>();
   for (const body of secrets.flatMap(pemBodies))
     for (let j = 0; j + KEY_FRAGMENT <= body.length; j++)
@@ -493,14 +494,16 @@ function redact(text: string, secrets: string[]): string {
 
   const redactions = new Redactions(text.length);
   for (const view of views(text)) {
-    for (const literal of literals)
+    for (const [literal, minSpan] of literals)
       // Overlapping matches too: indexOf from the next unit, not past the match.
       for (
         let i = view.text.indexOf(literal);
         i !== -1;
         i = view.text.indexOf(literal, i + 1)
-      )
-        redactions.add(view.start[i], view.end[i + literal.length - 1]);
+      ) {
+        const [from, to] = [view.start[i], view.end[i + literal.length - 1]];
+        if (to - from >= minSpan) redactions.add(from, to);
+      }
     if (fragments.size) addKeyFragments(view, fragments, redactions);
   }
   return redactions.applyTo(text);
