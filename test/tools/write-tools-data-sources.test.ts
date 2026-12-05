@@ -49,6 +49,22 @@ function makeResponse(opts: {
 
 const PASSWORD = "s3cret-pw-should-never-leak";
 
+/** A PEM whose last body line is short, as real keys' usually is. */
+const PEM =
+  "-----BEGIN PRIVATE KEY-----\n" +
+  "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n" +
+  "MzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDuictGeurT8jNbvJZHtCSuYEvu\n" +
+  "q7Xk9Zw+8Pa=\n" +
+  "-----END PRIVATE KEY-----\n";
+
+/** The first 12-character piece of `body` left in `text`, ignoring whitespace; null if none. */
+function leakedKeyFragment(text: string, body: string): string | null {
+  const flat = text.replace(/\s+/g, "");
+  for (let i = 0; i + 12 <= body.length; i++)
+    if (flat.includes(body.slice(i, i + 12))) return body.slice(i, i + 12);
+  return null;
+}
+
 const createdDataSource = {
   dataSource: {
     id: "ds_new123",
@@ -282,6 +298,34 @@ describe("create_data_source input schema", () => {
     expect(parsed.data.connection.port).toBe(5432);
   });
 
+  it("requires a password of at least 12 non-blank characters", async () => {
+    const schema = await createSchema();
+    const withPassword = (password: string) =>
+      schema.safeParse({
+        ...createArgs,
+        connection: { ...createArgs.connection, password },
+      });
+    const short = withPassword("a".repeat(11));
+    expect(short.success).toBe(false);
+    expect(short.error.issues[0].path).toEqual(["connection", "password"]);
+    expect(short.error.issues[0].message).toBe(
+      "Use a generated password of at least 12 characters",
+    );
+    expect(withPassword("a".repeat(12)).success).toBe(true);
+    expect(withPassword(`     x${" ".repeat(10)}`).success).toBe(false);
+  });
+
+  it("accepts only a PEM private key as clientKey", async () => {
+    const schema = await createSchema();
+    const withKey = (clientKey: string) =>
+      schema.safeParse({
+        ...createArgs,
+        connection: { ...createArgs.connection, clientKey },
+      });
+    expect(withKey(PEM).success).toBe(true);
+    expect(withKey(" ").success).toBe(false);
+  });
+
   it("rejects unknown connection keys", async () => {
     const parsed = (await createSchema()).safeParse({
       ...createArgs,
@@ -378,6 +422,113 @@ describe("scrubSecrets", () => {
     );
     expect(scrubSecrets("no secrets", [undefined, ""])).toBe("no secrets");
   });
+
+  it("redacts a PEM echoed with other whitespace, wrapping or line endings, or only in part", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const lines = PEM.trimEnd().split("\n");
+    const body = lines.slice(1, -1).join("");
+    for (const echo of [
+      PEM.trimEnd(),
+      PEM.replace(/\n/g, "\r\n"),
+      lines.join(" "),
+      lines.join(""),
+      lines.join("<br>"),
+      JSON.stringify(PEM).slice(1, -1),
+      body.replace(/(.{76})/g, "$1\n"), // re-wrapped at 76 columns
+      `bad key line: ${lines[1]}`,
+      `truncated: ${body.slice(20, 60)}`,
+    ]) {
+      const out = scrubSecrets(`error: ${echo} end`, [undefined, PEM]);
+      expect(leakedKeyFragment(out, body), echo).toBeNull();
+      expect(out.startsWith("error: ")).toBe(true);
+      expect(out.endsWith(" end")).toBe(true);
+    }
+    expect(scrubSecrets(`error: ${PEM} end`, [PEM])).toBe(
+      "error: [redacted] end",
+    );
+  });
+
+  it("redacts the other encodings an error body might use", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const cases: Array<[string, string]> = [
+      ["a/b x", "a%2fb%20x"], // lowercase percent hex
+      ["p w-long", "p+w-long"], // form encoding
+      ["it's!(x)", "it%27s%21%28x%29"], // strict RFC 3986
+      ["a&b<c>", "a\\u0026b\\u003cc\\u003e"], // \u-escaped JSON (Go style)
+      ["a&b<c>", "a\\u0026b\\u003Cc\\u003E"], // \u-escaped, uppercase hex
+      ["a&b<c>", "a&amp;b&lt;c&gt;"], // HTML entities
+    ];
+    for (const [secret, echo] of cases)
+      expect(scrubSecrets(`[${echo}]`, [secret])).toBe("[[redacted]]");
+  });
+
+  const withUserinfo = (password: string) => {
+    const url = new URL("postgres://db.example.com:5432/neondb");
+    url.username = "growthbook";
+    url.password = password;
+    return url.href;
+  };
+
+  it("redacts a password inside connection strings, form bodies and quoted config", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const { inspect } = await import("node:util");
+    const pw = `Sup3r$ecret@2024 x~'"\\(1)`;
+    for (const echo of [
+      `connect failed: ${withUserinfo(pw)}`, // WHATWG userinfo: raw and encoded mixed
+      encodeURI(`postgres://gb:${pw}@db.example.com/neondb`),
+      `/connect?${new URLSearchParams({ password: pw })}`,
+      `Invalid config ${inspect({ password: pw })}`,
+      `password='${pw.replace(/(['\\])/g, "\\$1")}'`, // libpq conninfo
+      JSON.stringify({
+        message: `upstream: ${JSON.stringify({ password: pw })}`,
+      }),
+      // A truncated (so unparsed) body, escaped as Go's encoder does
+      `{"message":"bad","password":"${pw
+        .replace(/\\/g, "\\\\")
+        .replace(
+          /[<>&'"]/g,
+          (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+        )}"`,
+    ]) {
+      const out = scrubSecrets(echo, [pw]);
+      expect(out, echo).toContain("[redacted]");
+      expect(out, echo).not.toContain("Sup3r");
+      expect(out, echo).not.toContain("ecret");
+    }
+  });
+
+  it("redacts a URL password whose literal %XX WHATWG leaves raw", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    for (const pw of ["50%4aoff@Sale 2024 é", "%41%42%2F%e9%zz%%"]) {
+      const out = scrubSecrets(`connect failed: ${withUserinfo(pw)}`, [pw]);
+      expect(out, pw).toBe(
+        "connect failed: postgres://growthbook:[redacted]@db.example.com:5432/neondb",
+      );
+    }
+  });
+
+  it("redacts a secret too long to fit in a regular expression", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const long = "k".repeat(40000) + "!";
+    expect(scrubSecrets(`x ${long} y`, [long])).toBe("x [redacted] y");
+  });
+
+  it("merges overlapping matches of one secret and of two", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    expect(scrubSecrets("err: xyzxyzxyzxyzxyz end", ["xyzxyzxyzxyz"])).toBe(
+      "err: [redacted] end",
+    );
+  });
+
+  it("merges overlapping matches so no fragment of either secret survives", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    expect(scrubSecrets("x abcdef y", ["abc", "bcdef"])).toBe("x [redacted] y");
+  });
+
+  it("does not throw on a secret that has no URL encoding", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    expect(scrubSecrets("x\uD800y", ["\uD800"])).toBe("x[redacted]y");
+  });
 });
 
 describe("update_data_source behaviour", () => {
@@ -439,5 +590,85 @@ describe("update_data_source behaviour", () => {
     expect((await p).content[0].text).toContain(
       "Warning: Forwarder sync failed",
     );
+  });
+});
+
+describe("create_data_source never returns a secret", () => {
+  const args = {
+    ...createArgs,
+    connection: { ...createArgs.connection, clientKey: PEM },
+  };
+  const body = PEM.trimEnd().split("\n").slice(1, -1).join("");
+
+  async function run(response: any) {
+    const tools = await registerWith(vi.fn(async () => response));
+    const tool = tools.find((t) => t.name === "create_data_source")!;
+    const p = tool.handler(args).then(
+      (r: any) => r.content[0].text as string,
+      (e: any) => e.message as string,
+    );
+    await vi.runAllTimersAsync();
+    return p;
+  }
+
+  function expectClean(text: string) {
+    expect(text).toContain("[redacted]");
+    expect(text).not.toContain(PASSWORD);
+    expect(leakedKeyFragment(text, body)).toBeNull();
+  }
+
+  it("in an API error echoing the password and the key", async () => {
+    expectClean(
+      await run(
+        makeResponse({
+          ok: false,
+          status: 400,
+          json: { message: `bad key ${PEM} for ${PASSWORD}` },
+        }),
+      ),
+    );
+  });
+
+  it("in a saved query's validation error", async () => {
+    const withError = structuredClone(createdDataSource);
+    (withError.dataSource.assignmentQueries[0] as any).error =
+      `ssl key ${PEM} rejected; password ${PASSWORD}`;
+    expectClean(
+      await run(makeResponse({ ok: true, status: 200, json: withError })),
+    );
+  });
+
+  it("in a 202 approval message and its poll location", async () => {
+    const text = await run(
+      makeResponse({
+        ok: true,
+        status: 202,
+        json: {
+          confirmation: { id: "cnf_1", status: "pending" },
+          message: `held: ${PASSWORD} ${PEM}`,
+        },
+        headers: {
+          Location: `/api/v1/confirmations/cnf_1?pw=${encodeURIComponent(PASSWORD)}`,
+        },
+      }),
+    );
+    expectClean(text);
+    expect(text).toContain("cnf_1");
+  });
+
+  it("in a 2xx body that isn't JSON, which is reported without the body", async () => {
+    const text = await run({
+      ok: true,
+      status: 200,
+      statusText: "",
+      headers: new Headers(),
+      json: async () => {
+        throw new SyntaxError(`Unexpected token in ${PASSWORD.slice(0, 10)}`);
+      },
+      text: async () => `<html>${PASSWORD}</html>`,
+    });
+    expect(text).toContain("isn't JSON");
+    expect(text).toContain("get_data_sources");
+    expect(text).not.toContain(PASSWORD.slice(0, 10));
   });
 });

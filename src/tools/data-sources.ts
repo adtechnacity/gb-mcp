@@ -57,8 +57,14 @@ const postgresConnectionSchema = z
       .describe("A dedicated read-only database user for GrowthBook"),
     password: z
       .string()
-      .min(1)
-      .describe("Stored encrypted by GrowthBook and never returned"),
+      .max(1024)
+      .refine(
+        (s) => s.trim().length >= 12,
+        "Use a generated password of at least 12 characters",
+      )
+      .describe(
+        "At least 12 characters (results redact it, and a short one would collide with ordinary text). Stored encrypted by GrowthBook and never returned",
+      ),
     defaultSchema: z.string().optional(),
     ssl: z
       .boolean()
@@ -66,7 +72,11 @@ const postgresConnectionSchema = z
       .describe("Set true for hosted Postgres (Neon, RDS, Supabase, ...)"),
     caCert: z.string().optional(),
     clientCert: z.string().optional(),
-    clientKey: z.string().optional(),
+    clientKey: z
+      .string()
+      .max(65536)
+      .regex(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, "A PEM private key")
+      .optional(),
   })
   .strict();
 
@@ -132,35 +142,238 @@ const identifierJoinQueriesSchema = z
   )
   .describe("Queries mapping one identifier type to another");
 
-const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * A decoded copy of some text. Each character keeps the span [start, end) of the
+ * original text it was decoded from, so a match found here redacts the original.
+ */
+interface View {
+  chars: string[];
+  start: number[];
+  end: number[];
+}
+
+type Rule = [RegExp, (m: RegExpExecArray) => string | null];
+
+const fromCodePoint = (n: number) => {
+  try {
+    return String.fromCodePoint(n);
+  } catch {
+    return null;
+  }
+};
+
+const percentBytes = (m: RegExpExecArray) => {
+  try {
+    return decodeURIComponent(m[0]);
+  } catch {
+    // Not UTF-8: read each byte as Latin-1.
+    return m[0].replace(/%([0-9a-fA-F]{2})/g, (_, h) =>
+      String.fromCharCode(parseInt(h, 16)),
+    );
+  }
+};
+
+const CONTROL: Record<string, string> = {
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  b: "\b",
+  f: "\f",
+  v: "\v",
+  "0": "\0",
+};
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
 
 /**
- * Redacts each secret, and the forms an error body could carry it in (JSON-escaped
- * once or twice, URL-encoded), in one pass, longest first, so a replacement is
- * never scanned again. handleResNotOk copies the API's error body verbatim.
+ * The escapes an echo can carry a secret in. Backslash covers JSON (any \u case),
+ * JS string literals, util.inspect and libpq conninfo quoting; percent covers
+ * encodeURIComponent, encodeURI and WHATWG URL userinfo alike, raw and encoded
+ * characters mixed; form adds + for a space.
+ */
+const DECODERS: Rule[][] = [
+  [
+    [/\\u([0-9a-fA-F]{4})/y, (m) => String.fromCharCode(parseInt(m[1], 16))],
+    [/\\x([0-9a-fA-F]{2})/y, (m) => String.fromCharCode(parseInt(m[1], 16))],
+    [/\\([nrtbfv0])/y, (m) => CONTROL[m[1]]],
+    [/\\([^\n])/y, (m) => m[1]],
+  ],
+  [[/(?:%[0-9a-fA-F]{2})+/y, percentBytes]],
+  [
+    [/(?:%[0-9a-fA-F]{2})+/y, percentBytes],
+    [/\+/y, () => " "],
+  ],
+  [
+    [/&#(\d{1,7});/y, (m) => fromCodePoint(Number(m[1]))],
+    [/&#[xX]([0-9a-fA-F]{1,6});/y, (m) => fromCodePoint(parseInt(m[1], 16))],
+    [/&([a-zA-Z]+);/y, (m) => NAMED_ENTITIES[m[1].toLowerCase()] ?? null],
+  ],
+];
+
+function decode(view: View, rules: Rule[]): View {
+  const out: View = { chars: [], start: [], end: [] };
+  const text = view.chars.join("");
+  // view.chars holds UTF-16 code units, so text indexes line up with it.
+  next: for (let i = 0; i < text.length;) {
+    for (const [re, toText] of rules) {
+      re.lastIndex = i;
+      const m = re.exec(text);
+      const decoded = m && m[0].length > 0 ? toText(m) : null;
+      if (m && decoded !== null) {
+        const [from, to] = [view.start[i], view.end[i + m[0].length - 1]];
+        for (const unit of decoded.split("")) {
+          out.chars.push(unit);
+          out.start.push(from);
+          out.end.push(to);
+        }
+        i += m[0].length;
+        continue next;
+      }
+    }
+    out.chars.push(view.chars[i]);
+    out.start.push(view.start[i]);
+    out.end.push(view.end[i]);
+    i++;
+  }
+  return out;
+}
+
+/** The text as is, and decoded by each decoder and by each pair of them. */
+function views(text: string): View[] {
+  const raw: View = {
+    chars: text.split(""),
+    start: [...Array(text.length).keys()],
+    end: [...Array(text.length).keys()].map((i) => i + 1),
+  };
+  const found = [raw];
+  for (const first of DECODERS) {
+    const once = decode(raw, first);
+    if (once.chars.join("") === text) continue;
+    found.push(once);
+    for (const second of DECODERS) found.push(decode(once, second));
+  }
+  return found;
+}
+
+/** A PEM key's base64 body; any run this long of it is redacted wherever it appears. */
+const KEY_FRAGMENT = 16;
+const BASE64_CHAR = /[A-Za-z0-9+/=]/;
+
+function pemBody(secret: string): string | null {
+  if (!/-----BEGIN [A-Z0-9 ]*-----/.test(secret)) return null;
+  const body = secret
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith("-----") && !/^[A-Za-z-]+:/.test(line))
+    .join("");
+  return body.length >= KEY_FRAGMENT ? body : null;
+}
+
+/** Spans of `view` holding a KEY_FRAGMENT-long piece of a key body, however re-wrapped. */
+function keyFragmentSpans(view: View, fragments: Set<string>) {
+  const spans: Array<[number, number]> = [];
+  let run: number[] = [];
+  const flush = () => {
+    const s = run.map((i) => view.chars[i]).join("");
+    for (let j = 0; j + KEY_FRAGMENT <= s.length; j++)
+      if (fragments.has(s.slice(j, j + KEY_FRAGMENT)))
+        spans.push([view.start[run[j]], view.end[run[j + KEY_FRAGMENT - 1]]]);
+    run = [];
+  };
+  const text = view.chars.join("");
+  for (let i = 0; i < text.length; i++) {
+    const br = /^<br\s*\/?>/i.exec(text.slice(i, i + 8));
+    if (BASE64_CHAR.test(text[i])) run.push(i);
+    else if (br) i += br[0].length - 1;
+    else if (!/\s/.test(text[i])) flush();
+  }
+  flush();
+  return spans;
+}
+
+/** The secret, trimmed, and with its line endings swapped. */
+/**
+ * The secret as a WHATWG URL password: it leaves a literal %XX raw, which the
+ * percent view would decode.
+ */
+function asUrlPassword(secret: string): string {
+  const url = new URL("postgres://h");
+  url.password = secret;
+  return url.password;
+}
+
+function literalForms(secret: string): string[] {
+  const lf = secret.replace(/\r\n/g, "\n");
+  const crlf = lf.replace(/\n/g, "\r\n");
+  return [
+    secret,
+    lf,
+    crlf,
+    secret.trim(),
+    lf.trim(),
+    crlf.trim(),
+    asUrlPassword(secret),
+  ].filter(Boolean);
+}
+
+function redact(text: string, secrets: string[]): string {
+  const literals = new Set(secrets.flatMap(literalForms));
+  const fragments = new Set<string>();
+  for (const body of secrets.map(pemBody))
+    for (let j = 0; body && j + KEY_FRAGMENT <= body.length; j++)
+      fragments.add(body.slice(j, j + KEY_FRAGMENT));
+
+  const spans: Array<[number, number]> = [];
+  for (const view of views(text)) {
+    const decoded = view.chars.join("");
+    for (const literal of literals)
+      for (let i = decoded.indexOf(literal); i !== -1;) {
+        spans.push([view.start[i], view.end[i + literal.length - 1]]);
+        i = decoded.indexOf(literal, i + 1); // overlapping matches too
+      }
+    if (fragments.size) spans.push(...keyFragmentSpans(view, fragments));
+  }
+  if (spans.length === 0) return text;
+
+  spans.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let cursor = 0;
+  let [start, end] = spans[0];
+  for (const [from, to] of spans.slice(1)) {
+    if (from <= end) {
+      end = Math.max(end, to);
+      continue;
+    }
+    out += `${text.slice(cursor, start)}[redacted]`;
+    cursor = end;
+    [start, end] = [from, to];
+  }
+  return `${out}${text.slice(cursor, start)}[redacted]${text.slice(end)}`;
+}
+
+/**
+ * Redacts each secret from text a tool returns, in any encoding an echo could
+ * carry it in, mixed encodings included (see DECODERS), and any 16-character
+ * piece of a PEM key's body. Overlapping matches merge into one "[redacted]".
+ * Fails closed: if redaction itself fails, nothing of the text is returned.
+ * handleResNotOk copies the API's error body verbatim, hence the need.
  */
 export function scrubSecrets(
   text: string,
   secrets: Array<string | undefined>,
 ): string {
-  const forms = new Set<string>();
-  for (const secret of secrets) {
-    if (!secret) continue;
-    const once = JSON.stringify(secret).slice(1, -1);
-    for (const form of [
-      secret,
-      once,
-      JSON.stringify(once).slice(1, -1),
-      encodeURIComponent(secret),
-    ])
-      forms.add(form);
+  const present = secrets.filter((s): s is string => Boolean(s));
+  if (present.length === 0) return text;
+  try {
+    return redact(text, present);
+  } catch {
+    return "[output withheld: it could not be checked for secrets]";
   }
-  if (forms.size === 0) return text;
-  const pattern = [...forms]
-    .sort((a, b) => b.length - a.length)
-    .map(escapeRegExp)
-    .join("|");
-  return text.replace(new RegExp(pattern, "g"), "[redacted]");
 }
 
 async function dataSourceWriteResult(
@@ -186,7 +399,15 @@ async function dataSourceWriteResult(
     return { content: [{ type: "text" as const, text }] };
   }
   await handleResNotOk(res);
-  const data = (await res.json()) as WriteDataSourceResponse;
+  let data: WriteDataSourceResponse;
+  try {
+    data = (await res.json()) as WriteDataSourceResponse;
+  } catch {
+    // The parser's message quotes the body: never forward it.
+    throw new Error(
+      `GrowthBook answered HTTP ${res.status} with a body that isn't JSON. Run get_data_sources before retrying: the data source may already exist.`,
+    );
+  }
   return {
     content: [
       { type: "text" as const, text: formatDataSourceWritten(data, verb) },
@@ -341,6 +562,7 @@ export function registerDataSourceTools({
             formatApiError(error, `creating data source '${args.name}'`, [
               "GrowthBook connects from its own servers: the host must accept connections from GrowthBook (allow-list its IPs if the database is firewalled).",
               "Check the database user's credentials and whether the server requires SSL (ssl: true).",
+              "If the request may have reached GrowthBook (a timeout or a network error), run get_data_sources before retrying: a retry would create a second data source.",
             ]),
             secrets,
           ),
