@@ -75,7 +75,10 @@ const postgresConnectionSchema = z
     clientKey: z
       .string()
       .max(65536)
-      .regex(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, "A PEM private key")
+      .regex(
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\r?\n/,
+        "A PEM private key with real line breaks (not \\n escapes or spaces)",
+      )
       .optional(),
   })
   .strict();
@@ -143,16 +146,35 @@ const identifierJoinQueriesSchema = z
   .describe("Queries mapping one identifier type to another");
 
 /**
- * A decoded copy of some text. Each character keeps the span [start, end) of the
- * original text it was decoded from, so a match found here redacts the original.
+ * A decoded copy of some text. Each UTF-16 unit of `text` keeps the span
+ * [start, end) of the original text it was decoded from, so a match found here
+ * redacts the original.
  */
 interface View {
-  chars: string[];
-  start: number[];
-  end: number[];
+  text: string;
+  start: Int32Array;
+  end: Int32Array;
 }
 
-type Rule = [RegExp, (m: RegExpExecArray) => string | null];
+type Span = [number, number];
+
+/** Decodes the escape at text[i]: its length and what it stands for, or null. */
+type Rule = (text: string, i: number) => [number, string] | null;
+
+interface Decoder {
+  /** The characters an escape starts with. */
+  starts: string;
+  rules: Rule[];
+}
+
+const sticky =
+  (re: RegExp, toText: (m: RegExpExecArray) => string | null): Rule =>
+  (text, i) => {
+    re.lastIndex = i;
+    const m = re.exec(text);
+    const decoded = m && m[0].length > 0 ? toText(m) : null;
+    return m && decoded !== null ? [m[0].length, decoded] : null;
+  };
 
 const fromCodePoint = (n: number) => {
   try {
@@ -161,16 +183,41 @@ const fromCodePoint = (n: number) => {
     return null;
   }
 };
+const hexCodePoint = (m: RegExpExecArray) => fromCodePoint(parseInt(m[1], 16));
 
-const percentBytes = (m: RegExpExecArray) => {
-  try {
-    return decodeURIComponent(m[0]);
-  } catch {
-    // Not UTF-8: read each byte as Latin-1.
-    return m[0].replace(/%([0-9a-fA-F]{2})/g, (_, h) =>
-      String.fromCharCode(parseInt(h, 16)),
-    );
+const HEX_PAIR = /[0-9a-fA-F]{2}/y;
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+/** The byte a %XX at text[i] stands for, or -1. */
+function percentByte(text: string, i: number): number {
+  if (text[i] !== "%") return -1;
+  HEX_PAIR.lastIndex = i + 1;
+  return HEX_PAIR.test(text) ? parseInt(text.slice(i + 1, i + 3), 16) : -1;
+}
+
+/**
+ * One character's %XX escapes: a UTF-8 sequence, or a single byte read as
+ * Latin-1 when they aren't valid UTF-8. One character at a time, so a match
+ * maps back to its own escapes rather than the whole encoded run.
+ */
+const percentChar: Rule = (text, i) => {
+  const lead = percentByte(text, i);
+  if (lead < 0) return null;
+  const size = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+  const bytes = [lead];
+  while (bytes.length < size) {
+    const next = percentByte(text, i + 3 * bytes.length);
+    if (next < 0x80 || next > 0xbf) break;
+    bytes.push(next);
   }
+  if (size > 1 && bytes.length === size) {
+    try {
+      return [3 * size, UTF8.decode(Uint8Array.from(bytes))];
+    } catch {
+      // Not UTF-8 after all: fall through to Latin-1.
+    }
+  }
+  return [3, String.fromCharCode(lead)];
 };
 
 const CONTROL: Record<string, string> = {
@@ -182,185 +229,276 @@ const CONTROL: Record<string, string> = {
   v: "\v",
   "0": "\0",
 };
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-};
+const NAMED_ENTITIES = new Map([
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+]);
+
+const percentU = sticky(/%u([0-9a-fA-F]{4})/y, hexCodePoint); // JS escape()
+
+const PERCENT: Decoder = { starts: "%", rules: [percentChar, percentU] };
 
 /**
- * The escapes an echo can carry a secret in. Backslash covers JSON (any \u case),
- * JS string literals, util.inspect and libpq conninfo quoting; percent covers
- * encodeURIComponent, encodeURI and WHATWG URL userinfo alike, raw and encoded
- * characters mixed; form adds + for a space.
+ * The escapes an echo can carry a secret in. Backslash covers JSON (any \u
+ * case), JS string literals, util.inspect, Python's \U and libpq conninfo
+ * quoting; percent covers encodeURIComponent, encodeURI, WHATWG URLs and
+ * escape(), raw and encoded characters mixed; form adds + for a space.
+ * Byte-level escapes of non-ASCII text (Python bytes repr, octal) are not
+ * decoded: nothing between GrowthBook and Postgres writes them.
  */
-const DECODERS: Rule[][] = [
-  [
-    [/\\u([0-9a-fA-F]{4})/y, (m) => String.fromCharCode(parseInt(m[1], 16))],
-    [/\\x([0-9a-fA-F]{2})/y, (m) => String.fromCharCode(parseInt(m[1], 16))],
-    [/\\([nrtbfv0])/y, (m) => CONTROL[m[1]]],
-    [/\\([^\n])/y, (m) => m[1]],
-  ],
-  [[/(?:%[0-9a-fA-F]{2})+/y, percentBytes]],
-  [
-    [/(?:%[0-9a-fA-F]{2})+/y, percentBytes],
-    [/\+/y, () => " "],
-  ],
-  [
-    [/&#(\d{1,7});/y, (m) => fromCodePoint(Number(m[1]))],
-    [/&#[xX]([0-9a-fA-F]{1,6});/y, (m) => fromCodePoint(parseInt(m[1], 16))],
-    [/&([a-zA-Z]+);/y, (m) => NAMED_ENTITIES[m[1].toLowerCase()] ?? null],
-  ],
+const DECODERS: Decoder[] = [
+  {
+    starts: "\\",
+    rules: [
+      sticky(/\\u\{([0-9a-fA-F]{1,6})\}/y, hexCodePoint),
+      sticky(/\\u([0-9a-fA-F]{4})/y, hexCodePoint),
+      sticky(/\\U([0-9a-fA-F]{8})/y, hexCodePoint),
+      sticky(/\\x([0-9a-fA-F]{2})/y, hexCodePoint),
+      sticky(/\\([nrtbfv0])/y, (m) => CONTROL[m[1]]),
+      sticky(/\\([^\n])/y, (m) => m[1]),
+    ],
+  },
+  PERCENT,
+  {
+    starts: "%+",
+    rules: [
+      percentChar,
+      percentU,
+      (text, i) => (text[i] === "+" ? [1, " "] : null),
+    ],
+  },
+  {
+    starts: "&",
+    rules: [
+      sticky(/&#(\d{1,7});/y, (m) => fromCodePoint(Number(m[1]))),
+      sticky(/&#[xX]([0-9a-fA-F]{1,6});/y, hexCodePoint),
+      sticky(
+        /&([a-zA-Z]+);/y,
+        (m) => NAMED_ENTITIES.get(m[1].toLowerCase()) ?? null,
+      ),
+    ],
+  },
 ];
 
-function decode(view: View, rules: Rule[]): View {
-  const out: View = { chars: [], start: [], end: [] };
-  const text = view.chars.join("");
-  // view.chars holds UTF-16 code units, so text indexes line up with it.
-  next: for (let i = 0; i < text.length;) {
-    for (const [re, toText] of rules) {
-      re.lastIndex = i;
-      const m = re.exec(text);
-      const decoded = m && m[0].length > 0 ? toText(m) : null;
-      if (m && decoded !== null) {
-        const [from, to] = [view.start[i], view.end[i + m[0].length - 1]];
-        for (const unit of decoded.split("")) {
-          out.chars.push(unit);
-          out.start.push(from);
-          out.end.push(to);
-        }
-        i += m[0].length;
-        continue next;
-      }
-    }
-    out.chars.push(view.chars[i]);
-    out.start.push(view.start[i]);
-    out.end.push(view.end[i]);
-    i++;
-  }
-  return out;
+function rawView(text: string): View {
+  const start = new Int32Array(text.length);
+  const end = new Int32Array(text.length);
+  for (let i = 0; i < text.length; i++) [start[i], end[i]] = [i, i + 1];
+  return { text, start, end };
 }
 
-/** The text as is, and decoded by each decoder and by each pair of them. */
-function views(text: string): View[] {
-  const raw: View = {
-    chars: text.split(""),
-    start: [...Array(text.length).keys()],
-    end: [...Array(text.length).keys()].map((i) => i + 1),
+/** Every escape decodes to fewer UTF-16 units than it spans, so the output fits. */
+function decode(view: View, { starts, rules }: Decoder): View {
+  const { text } = view;
+  const start = new Int32Array(text.length);
+  const end = new Int32Array(text.length);
+  const pieces: string[] = [];
+  let written = 0;
+  let copied = 0; // text before this index is already in `pieces`
+  const copyUpTo = (to: number) => {
+    pieces.push(text.slice(copied, to));
+    start.set(view.start.subarray(copied, to), written);
+    end.set(view.end.subarray(copied, to), written);
+    written += to - copied;
   };
-  const found = [raw];
+  for (let i = 0; i < text.length; i++) {
+    if (!starts.includes(text[i])) continue;
+    for (const rule of rules) {
+      const hit = rule(text, i);
+      if (!hit) continue;
+      const [length, decoded] = hit;
+      copyUpTo(i);
+      pieces.push(decoded);
+      start.fill(view.start[i], written, written + decoded.length);
+      end.fill(view.end[i + length - 1], written, written + decoded.length);
+      written += decoded.length;
+      copied = i + length;
+      i = copied - 1;
+      break;
+    }
+  }
+  copyUpTo(text.length);
+  return {
+    text: pieces.join(""),
+    start: start.subarray(0, written),
+    end: end.subarray(0, written),
+  };
+}
+
+/**
+ * The text as is, then decoded by each decoder and by each pair of them. One
+ * at a time, so at most three copies of the text are held.
+ */
+function* views(text: string): Generator<View> {
+  const raw = rawView(text);
+  yield raw;
   for (const first of DECODERS) {
     const once = decode(raw, first);
-    if (once.chars.join("") === text) continue;
-    found.push(once);
-    for (const second of DECODERS) found.push(decode(once, second));
+    if (once.text === text) continue;
+    yield once;
+    for (const second of DECODERS) {
+      const twice = decode(once, second);
+      if (twice.text !== once.text) yield twice;
+    }
   }
-  return found;
+}
+
+/** Collects spans that arrive in order, merging each into the one before when they touch. */
+class SpanRun {
+  private open: Span | null = null;
+  constructor(private readonly spans: Span[]) {}
+  add(from: number, to: number) {
+    if (this.open && from <= this.open[1])
+      this.open[1] = Math.max(this.open[1], to);
+    else {
+      this.close();
+      this.open = [from, to];
+    }
+  }
+  close() {
+    if (this.open) this.spans.push(this.open);
+    this.open = null;
+  }
 }
 
 /** A PEM key's base64 body; any run this long of it is redacted wherever it appears. */
 const KEY_FRAGMENT = 16;
-const BASE64_CHAR = /[A-Za-z0-9+/=]/;
 
-function pemBody(secret: string): string | null {
-  if (!/-----BEGIN [A-Z0-9 ]*-----/.test(secret)) return null;
-  const body = secret
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => !line.startsWith("-----") && !/^[A-Za-z-]+:/.test(line))
-    .join("");
-  return body.length >= KEY_FRAGMENT ? body : null;
+/**
+ * The base64 body of each PEM block in a secret, however its lines are broken:
+ * real or escaped (\n) newlines, spaces, or none at all.
+ */
+function pemBodies(secret: string): string[] {
+  const text = secret.replace(/\\r\\n|\\[nr]/g, "\n");
+  const block =
+    /-----BEGIN [^-\r\n]*-----([\s\S]*?)(?:-----END [^-\r\n]*-----|$)/g;
+  const bodies: string[] = [];
+  for (const [, inside] of text.matchAll(block)) {
+    const body = inside
+      .split(/\r\n|\r|\n/)
+      .filter((line) => !/^\s*[A-Za-z-]+:/.test(line)) // Proc-Type:, DEK-Info:
+      .join("")
+      .replace(/[^A-Za-z0-9+/=]/g, "");
+    if (body.length >= KEY_FRAGMENT) bodies.push(body);
+  }
+  return bodies;
 }
 
-/** Spans of `view` holding a KEY_FRAGMENT-long piece of a key body, however re-wrapped. */
-function keyFragmentSpans(view: View, fragments: Set<string>) {
-  const spans: Array<[number, number]> = [];
+const isBase64 = (c: number) =>
+  (c >= 65 && c <= 90) || // A-Z
+  (c >= 97 && c <= 122) || // a-z
+  (c >= 48 && c <= 57) || // 0-9
+  c === 43 || // +
+  c === 47 || // /
+  c === 61; // =
+const isSpace = (c: number) => c === 32 || (c >= 9 && c <= 13) || c === 160;
+const LINE_BREAK_TAG = /<br\s*\/?>/iy;
+
+/** The length of a <br> tag at text[i], or 0. */
+function lineBreakTagAt(text: string, i: number): number {
+  LINE_BREAK_TAG.lastIndex = i;
+  return LINE_BREAK_TAG.test(text) ? LINE_BREAK_TAG.lastIndex - i : 0;
+}
+
+/**
+ * Adds the spans of `view` holding a KEY_FRAGMENT-long piece of a key body,
+ * however re-wrapped: base64 runs are read across whitespace and <br> tags.
+ */
+function addKeyFragmentSpans(
+  view: View,
+  fragments: Set<string>,
+  spans: Span[],
+) {
+  const { text } = view;
   let run: number[] = [];
   const flush = () => {
-    const s = run.map((i) => view.chars[i]).join("");
+    const s = run.map((i) => text[i]).join("");
+    const matches = new SpanRun(spans);
     for (let j = 0; j + KEY_FRAGMENT <= s.length; j++)
       if (fragments.has(s.slice(j, j + KEY_FRAGMENT)))
-        spans.push([view.start[run[j]], view.end[run[j + KEY_FRAGMENT - 1]]]);
+        matches.add(view.start[run[j]], view.end[run[j + KEY_FRAGMENT - 1]]);
+    matches.close();
     run = [];
   };
-  const text = view.chars.join("");
   for (let i = 0; i < text.length; i++) {
-    const br = /^<br\s*\/?>/i.exec(text.slice(i, i + 8));
-    if (BASE64_CHAR.test(text[i])) run.push(i);
-    else if (br) i += br[0].length - 1;
-    else if (!/\s/.test(text[i])) flush();
+    const c = text.charCodeAt(i);
+    if (isBase64(c)) run.push(i);
+    else if (!isSpace(c)) {
+      const tag = c === 60 ? lineBreakTagAt(text, i) : 0; // 60 is <
+      if (tag) i += tag - 1;
+      else flush();
+    }
   }
   flush();
-  return spans;
 }
 
-/** The secret, trimmed, and with its line endings swapped. */
-/**
- * The secret as a WHATWG URL password: it leaves a literal %XX raw, which the
- * percent view would decode.
- */
-function asUrlPassword(secret: string): string {
-  const url = new URL("postgres://h");
-  url.password = secret;
-  return url.password;
-}
-
+/** The forms of a secret that the decoded views can't produce from an echo. */
 function literalForms(secret: string): string[] {
   const lf = secret.replace(/\r\n/g, "\n");
   const crlf = lf.replace(/\n/g, "\r\n");
+  const swapQuote = (quote: string, by: string) => secret.split(quote).join(by);
   return [
-    secret,
-    lf,
-    crlf,
-    secret.trim(),
-    lf.trim(),
-    crlf.trim(),
-    asUrlPassword(secret),
+    ...[secret, lf, crlf].flatMap((s) => [s, s.trim()]),
+    // Its own %XX left raw by an encoder (WHATWG URLs do), as the percent views read it.
+    decode(rawView(secret), PERCENT).text,
+    swapQuote("'", "''"), // SQL literals, YAML single-quoted strings
+    swapQuote('"', '""'), // CSV, SQL identifiers
+    swapQuote("'", `'\\''`), // POSIX shell single quotes
+    swapQuote("'", `'"'"'`),
   ].filter(Boolean);
 }
 
 function redact(text: string, secrets: string[]): string {
   const literals = new Set(secrets.flatMap(literalForms));
   const fragments = new Set<string>();
-  for (const body of secrets.map(pemBody))
-    for (let j = 0; body && j + KEY_FRAGMENT <= body.length; j++)
+  for (const body of secrets.flatMap(pemBodies))
+    for (let j = 0; j + KEY_FRAGMENT <= body.length; j++)
       fragments.add(body.slice(j, j + KEY_FRAGMENT));
 
-  const spans: Array<[number, number]> = [];
+  const spans: Span[] = [];
   for (const view of views(text)) {
-    const decoded = view.chars.join("");
-    for (const literal of literals)
-      for (let i = decoded.indexOf(literal); i !== -1;) {
-        spans.push([view.start[i], view.end[i + literal.length - 1]]);
-        i = decoded.indexOf(literal, i + 1); // overlapping matches too
-      }
-    if (fragments.size) spans.push(...keyFragmentSpans(view, fragments));
+    for (const literal of literals) {
+      const matches = new SpanRun(spans);
+      // Overlapping matches too: indexOf from the next unit, not past the match.
+      for (
+        let i = view.text.indexOf(literal);
+        i !== -1;
+        i = view.text.indexOf(literal, i + 1)
+      )
+        matches.add(view.start[i], view.end[i + literal.length - 1]);
+      matches.close();
+    }
+    if (fragments.size) addKeyFragmentSpans(view, fragments, spans);
   }
   if (spans.length === 0) return text;
 
   spans.sort((a, b) => a[0] - b[0]);
+  const merged: Span[] = [];
+  const all = new SpanRun(merged);
+  for (const [from, to] of spans) all.add(from, to);
+  all.close();
   let out = "";
   let cursor = 0;
-  let [start, end] = spans[0];
-  for (const [from, to] of spans.slice(1)) {
-    if (from <= end) {
-      end = Math.max(end, to);
-      continue;
-    }
-    out += `${text.slice(cursor, start)}[redacted]`;
-    cursor = end;
-    [start, end] = [from, to];
+  for (const [from, to] of merged) {
+    out += `${text.slice(cursor, from)}[redacted]`;
+    cursor = to;
   }
-  return `${out}${text.slice(cursor, start)}[redacted]${text.slice(end)}`;
+  return out + text.slice(cursor);
 }
+
+/** Longer text isn't checked: it's withheld. GrowthBook's answers are far shorter. */
+const MAX_CHECKED_LENGTH = 1_000_000;
+const WITHHELD =
+  "[output withheld: it could not be checked for secrets. The data source may have been created: run get_data_sources before retrying]";
 
 /**
  * Redacts each secret from text a tool returns, in any encoding an echo could
  * carry it in, mixed encodings included (see DECODERS), and any 16-character
  * piece of a PEM key's body. Overlapping matches merge into one "[redacted]".
- * Fails closed: if redaction itself fails, nothing of the text is returned.
+ * Fails closed: if the text can't be checked, none of it is returned.
  * handleResNotOk copies the API's error body verbatim, hence the need.
  */
 export function scrubSecrets(
@@ -369,10 +507,11 @@ export function scrubSecrets(
 ): string {
   const present = secrets.filter((s): s is string => Boolean(s));
   if (present.length === 0) return text;
+  if (text.length > MAX_CHECKED_LENGTH) return WITHHELD;
   try {
     return redact(text, present);
   } catch {
-    return "[output withheld: it could not be checked for secrets]";
+    return WITHHELD;
   }
 }
 
@@ -405,7 +544,11 @@ async function dataSourceWriteResult(
   } catch {
     // The parser's message quotes the body: never forward it.
     throw new Error(
-      `GrowthBook answered HTTP ${res.status} with a body that isn't JSON. Run get_data_sources before retrying: the data source may already exist.`,
+      `GrowthBook answered HTTP ${res.status} with a body that isn't JSON. ${
+        verb === "created"
+          ? "Run get_data_sources before retrying: the data source may already exist."
+          : "Run get_data_sources with the datasourceId before retrying: the update may already be applied, and a query sent without an id would be added twice."
+      }`,
     );
   }
   return {
