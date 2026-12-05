@@ -326,6 +326,7 @@ describe("create_data_source input schema", () => {
       });
     expect(withKey(PEM).success).toBe(true);
     expect(withKey(PEM.replace(/\n/g, "\r\n")).success).toBe(true);
+    expect(withKey(PEM.replace("-----\n", "----- \t\r\n")).success).toBe(true);
     expect(withKey(" ").success).toBe(false);
     // TLS can't load a key without real line breaks, so say so up front.
     const escaped = withKey(PEM.replace(/\n/g, "\\n"));
@@ -433,6 +434,7 @@ describe("scrubSecrets", () => {
 
   it("redacts a PEM echoed with other whitespace, wrapping or line endings, or only in part", async () => {
     const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const { inspect } = await import("node:util");
     const lines = PEM.trimEnd().split("\n");
     const body = lines.slice(1, -1).join("");
     for (const echo of [
@@ -445,6 +447,8 @@ describe("scrubSecrets", () => {
       body.replace(/(.{76})/g, "$1\n"), // re-wrapped at 76 columns
       `bad key line: ${lines[1]}`,
       `truncated: ${body.slice(20, 60)}`,
+      inspect({ clientKey: PEM }), // 'line\n' + 'line\n' + ...
+      body.replace(/(.{64})/g, "$1\u3000"), // re-wrapped with Unicode spaces
     ]) {
       const out = scrubSecrets(`error: ${echo} end`, [undefined, PEM]);
       expect(leakedKeyFragment(out, body), echo).toBeNull();
@@ -503,10 +507,29 @@ describe("scrubSecrets", () => {
       ['Kx9"mQ2#vL7$pR4', 'Kx9""mQ2#vL7$pR4'], // CSV, SQL identifier
       ["it's-a-secret", "it'\\''s-a-secret"], // POSIX shell quoting
       ["  padded-secret  ", "padded-secret"], // echoed trimmed
-      ["&constructor;-pw", "&constructor;-pw"], // not an entity
+      ["p+ss wo@rd-secret", "p+ss%20wo@rd-secret"], // encodeURI keeps the +
+      ["Kx9mQ2\uFEFFvL7pR4z", "Kx9mQ2%EF%BB%BFvL7pR4z"], // U+FEFF, percent-encoded
+      ["temp-°Ã©-2026x", "temp-%B0%C3%A9-2026x"], // escape(): Latin-1 bytes
     ];
     for (const [secret, echo] of cases)
-      expect(scrubSecrets(`[${echo}]`, [secret])).toBe("[[redacted]]");
+      expect(scrubSecrets(`[${echo}]`, [secret]), echo).toBe("[[redacted]]");
+    // Object.prototype names are not entities.
+    expect(
+      scrubSecrets("&constructor; pw: it&#39;s-a-secret-pw", [
+        "it's-a-secret-pw",
+      ]),
+    ).toBe("&constructor; pw: [redacted]");
+  });
+
+  it("does not redact ordinary text that a %XX-heavy password decodes to", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const sql = "SELECT\n    user_id,\n    variation_id\nFROM exposures AAAA";
+    for (const pw of ["%20%20%20%20", "%41%41%41%41"])
+      expect(scrubSecrets(sql, [pw]), pw).toBe(sql);
+    const pw = '%41%41%41%41"';
+    expect(scrubSecrets(`connect failed: ${withUserinfo(pw)}`, [pw])).toBe(
+      "connect failed: postgres://growthbook:[redacted]@db.example.com:5432/neondb",
+    );
   });
 
   const withUserinfo = (password: string) => {
@@ -523,10 +546,6 @@ describe("scrubSecrets", () => {
     for (const echo of [
       `connect failed: ${withUserinfo(pw)}`, // WHATWG userinfo: raw and encoded mixed
       encodeURI(`postgres://gb:${pw}@db.example.com/neondb`),
-      encodeURI(`postgres://gb:p+${pw}@db.example.com/neondb`).replace(
-        "p+",
-        "",
-      ),
       `/connect?${new URLSearchParams({ password: pw })}`,
       `Invalid config ${inspect({ password: pw })}`,
       `password='${pw.replace(/(['\\])/g, "\\$1")}'`, // libpq conninfo

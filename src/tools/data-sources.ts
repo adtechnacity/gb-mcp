@@ -45,6 +45,9 @@ const EVENT_TRACKERS = [
   "custom",
 ] as const;
 
+/** Shorter secrets, or forms of them, would collide with ordinary text when redacted. */
+const MIN_SECRET_LENGTH = 12;
+
 const postgresConnectionSchema = z
   .object({
     type: z.literal("postgres"),
@@ -59,7 +62,7 @@ const postgresConnectionSchema = z
       .string()
       .max(1024)
       .refine(
-        (s) => s.trim().length >= 12,
+        (s) => s.trim().length >= MIN_SECRET_LENGTH,
         "Use a generated password of at least 12 characters",
       )
       .describe(
@@ -76,7 +79,7 @@ const postgresConnectionSchema = z
       .string()
       .max(65536)
       .regex(
-        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\r?\n/,
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t\r]*\n/,
         "A PEM private key with real line breaks (not \\n escapes or spaces)",
       )
       .optional(),
@@ -156,8 +159,6 @@ interface View {
   end: Int32Array;
 }
 
-type Span = [number, number];
-
 /** Decodes the escape at text[i]: its length and what it stands for, or null. */
 type Rule = (text: string, i: number) => [number, string] | null;
 
@@ -186,7 +187,8 @@ const fromCodePoint = (n: number) => {
 const hexCodePoint = (m: RegExpExecArray) => fromCodePoint(parseInt(m[1], 16));
 
 const HEX_PAIR = /[0-9a-fA-F]{2}/y;
-const UTF8 = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM keeps a U+FEFF: each character is decoded as a stream of its own.
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** The byte a %XX at text[i] stands for, or -1. */
 function percentByte(text: string, i: number): number {
@@ -346,21 +348,35 @@ function* views(text: string): Generator<View> {
   }
 }
 
-/** Collects spans that arrive in order, merging each into the one before when they touch. */
-class SpanRun {
-  private open: Span | null = null;
-  constructor(private readonly spans: Span[]) {}
-  add(from: number, to: number) {
-    if (this.open && from <= this.open[1])
-      this.open[1] = Math.max(this.open[1], to);
-    else {
-      this.close();
-      this.open = [from, to];
-    }
+/**
+ * The stretches of the original text to redact, kept as how many matches cover
+ * each position: one number per character, however many matches there are.
+ */
+class Redactions {
+  private readonly delta: Int32Array;
+  private empty = true;
+  constructor(length: number) {
+    this.delta = new Int32Array(length + 1);
   }
-  close() {
-    if (this.open) this.spans.push(this.open);
-    this.open = null;
+  add(from: number, to: number) {
+    this.delta[from]++;
+    this.delta[to]--;
+    this.empty = false;
+  }
+  /** The text with each covered stretch (overlapping or touching matches merged) as one "[redacted]". */
+  applyTo(text: string): string {
+    if (this.empty) return text;
+    let out = "";
+    let cursor = 0;
+    let depth = 0;
+    for (let i = 0; i <= text.length; i++) {
+      const before = depth;
+      depth += this.delta[i];
+      if (before === 0 && depth > 0)
+        out += `${text.slice(cursor, i)}[redacted]`;
+      else if (before > 0 && depth === 0) cursor = i;
+    }
+    return out + text.slice(cursor);
   }
 }
 
@@ -394,45 +410,57 @@ const isBase64 = (c: number) =>
   c === 43 || // +
   c === 47 || // /
   c === 61; // =
-const isSpace = (c: number) => c === 32 || (c >= 9 && c <= 13) || c === 160;
-const LINE_BREAK_TAG = /<br\s*\/?>/iy;
+const isSpace = (c: number) =>
+  c === 32 ||
+  (c >= 9 && c <= 13) ||
+  (c > 127 && /\s/.test(String.fromCharCode(c)));
 
-/** The length of a <br> tag at text[i], or 0. */
-function lineBreakTagAt(text: string, i: number): number {
-  LINE_BREAK_TAG.lastIndex = i;
-  return LINE_BREAK_TAG.test(text) ? LINE_BREAK_TAG.lastIndex - i : 0;
+/** What else can join a wrapped key's lines: <br> tags, and util.inspect's ' + '. */
+const LINE_JOIN = /<br\s*\/?>|['"]\s*\+\s*['"]/iy;
+
+/** The length of a LINE_JOIN at text[i], or 0. */
+function lineJoinAt(text: string, i: number): number {
+  const c = text[i];
+  if (c !== "<" && c !== "'" && c !== '"') return 0;
+  LINE_JOIN.lastIndex = i;
+  return LINE_JOIN.test(text) ? LINE_JOIN.lastIndex - i : 0;
 }
 
 /**
- * Adds the spans of `view` holding a KEY_FRAGMENT-long piece of a key body,
- * however re-wrapped: base64 runs are read across whitespace and <br> tags.
+ * Marks each KEY_FRAGMENT-long piece of a key body in `view`, however
+ * re-wrapped: base64 runs are read across whitespace and LINE_JOINs.
  */
-function addKeyFragmentSpans(
+function addKeyFragments(
   view: View,
   fragments: Set<string>,
-  spans: Span[],
+  redactions: Redactions,
 ) {
   const { text } = view;
   let run: number[] = [];
   const flush = () => {
     const s = run.map((i) => text[i]).join("");
-    const matches = new SpanRun(spans);
     for (let j = 0; j + KEY_FRAGMENT <= s.length; j++)
       if (fragments.has(s.slice(j, j + KEY_FRAGMENT)))
-        matches.add(view.start[run[j]], view.end[run[j + KEY_FRAGMENT - 1]]);
-    matches.close();
+        redactions.add(view.start[run[j]], view.end[run[j + KEY_FRAGMENT - 1]]);
     run = [];
   };
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
     if (isBase64(c)) run.push(i);
     else if (!isSpace(c)) {
-      const tag = c === 60 ? lineBreakTagAt(text, i) : 0; // 60 is <
-      if (tag) i += tag - 1;
+      const join = lineJoinAt(text, i);
+      if (join) i += join - 1;
       else flush();
     }
   }
   flush();
+}
+
+/** The secret as a WHATWG URL password: a literal %XX in it stays raw. */
+function asUrlPassword(secret: string): string {
+  const url = new URL("postgres://h");
+  url.password = secret;
+  return url.password;
 }
 
 /** The forms of a secret that the decoded views can't produce from an echo. */
@@ -440,10 +468,15 @@ function literalForms(secret: string): string[] {
   const lf = secret.replace(/\r\n/g, "\n");
   const crlf = lf.replace(/\n/g, "\r\n");
   const swapQuote = (quote: string, by: string) => secret.split(quote).join(by);
+  // Its own %XX left raw by an encoder (WHATWG URLs do anywhere in a URL), as
+  // the percent views read it; unless that's too short to be told from other text.
+  const percentRead = decode(rawView(secret), PERCENT).text;
+  const minLength = Math.min(MIN_SECRET_LENGTH, secret.trim().length);
   return [
     ...[secret, lf, crlf].flatMap((s) => [s, s.trim()]),
-    // Its own %XX left raw by an encoder (WHATWG URLs do), as the percent views read it.
-    decode(rawView(secret), PERCENT).text,
+    percentRead.trim().length >= minLength ? percentRead : "",
+    asUrlPassword(secret),
+    escape(secret), // Latin-1 characters as %XX, which the percent views read as UTF-8
     swapQuote("'", "''"), // SQL literals, YAML single-quoted strings
     swapQuote('"', '""'), // CSV, SQL identifiers
     swapQuote("'", `'\\''`), // POSIX shell single quotes
@@ -458,35 +491,19 @@ function redact(text: string, secrets: string[]): string {
     for (let j = 0; j + KEY_FRAGMENT <= body.length; j++)
       fragments.add(body.slice(j, j + KEY_FRAGMENT));
 
-  const spans: Span[] = [];
+  const redactions = new Redactions(text.length);
   for (const view of views(text)) {
-    for (const literal of literals) {
-      const matches = new SpanRun(spans);
+    for (const literal of literals)
       // Overlapping matches too: indexOf from the next unit, not past the match.
       for (
         let i = view.text.indexOf(literal);
         i !== -1;
         i = view.text.indexOf(literal, i + 1)
       )
-        matches.add(view.start[i], view.end[i + literal.length - 1]);
-      matches.close();
-    }
-    if (fragments.size) addKeyFragmentSpans(view, fragments, spans);
+        redactions.add(view.start[i], view.end[i + literal.length - 1]);
+    if (fragments.size) addKeyFragments(view, fragments, redactions);
   }
-  if (spans.length === 0) return text;
-
-  spans.sort((a, b) => a[0] - b[0]);
-  const merged: Span[] = [];
-  const all = new SpanRun(merged);
-  for (const [from, to] of spans) all.add(from, to);
-  all.close();
-  let out = "";
-  let cursor = 0;
-  for (const [from, to] of merged) {
-    out += `${text.slice(cursor, from)}[redacted]`;
-    cursor = to;
-  }
-  return out + text.slice(cursor);
+  return redactions.applyTo(text);
 }
 
 /** Longer text isn't checked: it's withheld. GrowthBook's answers are far shorter. */
