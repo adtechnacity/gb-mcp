@@ -593,6 +593,13 @@ describe("scrubSecrets", () => {
       path.pathname = pw;
       expect(scrubSecrets(path.href, [pw]), pw).toBe("https://h/[redacted]");
     }
+    // Ends in a partial escape that the next character completes.
+    const partial = "%9%\r\n9F%\nx%4";
+    const encoded = new URL("postgres://h");
+    encoded.password = partial;
+    expect(scrubSecrets(`msg ,${encoded.password}4 end`, [partial])).toBe(
+      "msg ,[redacted]4 end",
+    );
     // A URL parser strips the trailing space the password ends with.
     const spaced = "Pässw%C3%B6rd-2024 ";
     expect(

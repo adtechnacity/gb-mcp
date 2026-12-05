@@ -457,6 +457,16 @@ function addKeyFragments(
 }
 
 /**
+ * The secret as a WHATWG URL password. The percent views can't always read it
+ * back: a password ending in "%4" next to a "4" in the text decodes as "%44".
+ */
+function asUrlPassword(secret: string): string {
+  const url = new URL("postgres://h");
+  url.password = secret;
+  return url.password;
+}
+
+/**
  * The forms of a secret that the decoded views can't produce from an echo,
  * each with how many characters of the original text a match must span.
  */
@@ -466,6 +476,7 @@ function literalForms(secret: string): Array<[string, number]> {
   const swapQuote = (quote: string, by: string) => secret.split(quote).join(by);
   const forms: Array<[string, number]> = [
     ...[secret, lf, crlf].flatMap((s) => [s, s.trim()]),
+    asUrlPassword(secret),
     escape(secret), // Latin-1 characters as %XX, which the percent views read as UTF-8
     swapQuote("'", "''"), // SQL literals, YAML single-quoted strings
     swapQuote('"', '""'), // CSV, SQL identifiers
