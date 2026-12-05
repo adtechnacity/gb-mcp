@@ -99,10 +99,23 @@ export type ListDataSourcesResponse =
   Paths["/data-sources"]["get"]["responses"][200]["content"]["application/json"];
 export type GetDataSourceResponse =
   Paths["/data-sources/{id}"]["get"]["responses"][200]["content"]["application/json"];
-// POST /data-sources and POST /data-sources/{id} answer 200 with the same
-// `{ dataSource }` shape as GET. They are missing from api-types.d.ts, which
-// predates them (regenerating it needs the spec's /v1 path-prefix migration).
-export type WriteDataSourceResponse = GetDataSourceResponse;
+// POST /data-sources and POST /data-sources/{id} answer 200 with `{ dataSource }`.
+// They are missing from api-types.d.ts, which predates them (regenerating it needs
+// the spec's /v1 path-prefix migration), so the fields the current API adds are
+// typed here: a query that fails validation is still saved, with `error` set.
+type DataSourceV1 = GetDataSourceResponse["dataSource"];
+export type WriteDataSourceResponse = {
+  dataSource: Omit<DataSourceV1, "assignmentQueries"> & {
+    assignmentQueries: Array<
+      DataSourceV1["assignmentQueries"][number] & {
+        identifierTypes?: string[];
+        error?: string | null;
+      }
+    >;
+  };
+  /** Update only: set if the update saved but syncing the Event Forwarder failed */
+  eventForwarderWarning?: string;
+};
 
 // 202 answer of a write the organization holds for a person to approve.
 // Hand-typed for the same reason as WriteDataSourceResponse.

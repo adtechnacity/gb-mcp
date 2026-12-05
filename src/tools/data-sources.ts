@@ -132,14 +132,35 @@ const identifierJoinQueriesSchema = z
   )
   .describe("Queries mapping one identifier type to another");
 
-// handleResNotOk copies the API's error body verbatim; strip the password
-// in case the warehouse error echoed it.
-function scrubSecret(text: string, secret: string): string {
-  const escaped = JSON.stringify(secret).slice(1, -1);
-  return [secret, escaped].reduce(
-    (out, s) => out.split(s).join("[redacted]"),
-    text,
-  );
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Redacts each secret, and the forms an error body could carry it in (JSON-escaped
+ * once or twice, URL-encoded), in one pass, longest first, so a replacement is
+ * never scanned again. handleResNotOk copies the API's error body verbatim.
+ */
+export function scrubSecrets(
+  text: string,
+  secrets: Array<string | undefined>,
+): string {
+  const forms = new Set<string>();
+  for (const secret of secrets) {
+    if (!secret) continue;
+    const once = JSON.stringify(secret).slice(1, -1);
+    for (const form of [
+      secret,
+      once,
+      JSON.stringify(once).slice(1, -1),
+      encodeURIComponent(secret),
+    ])
+      forms.add(form);
+  }
+  if (forms.size === 0) return text;
+  const pattern = [...forms]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join("|");
+  return text.replace(new RegExp(pattern, "g"), "[redacted]");
 }
 
 async function dataSourceWriteResult(
@@ -148,8 +169,14 @@ async function dataSourceWriteResult(
   what: string,
 ) {
   // 202 is a 2xx, so it must be handled before treating the body as a data source.
+  // An unreadable 202 body is still a held change: resending would queue another.
   if (res.status === 202) {
-    const held = (await res.json()) as ConfirmationHeldResponse;
+    let held: ConfirmationHeldResponse | null = null;
+    try {
+      held = (await res.json()) as ConfirmationHeldResponse;
+    } catch {
+      held = null;
+    }
     const text = formatConfirmationHeld(
       held,
       what,
@@ -259,7 +286,7 @@ export function registerDataSourceTools({
     {
       title: "Create Data Source",
       description:
-        "Creates a Postgres data source: the database GrowthBook queries to analyze experiments. GrowthBook tests the connection and runs each assignment query before saving, so the database must be reachable from GrowthBook and the SQL valid. Call get_data_sources first so you don't create a duplicate, and get_projects for project IDs. The password is stored encrypted and never returned, but it is part of this call's arguments, so use a dedicated read-only database user. Connection settings can't be changed through the API afterwards (GrowthBook UI only). Other warehouse types are set up in the GrowthBook UI. If the organization requires approval for data source changes, the result says it is held for approval and nothing exists until a person approves it.",
+        "Creates a Postgres data source: the database GrowthBook queries to analyze experiments. GrowthBook tests the connection before saving, so the database must be reachable from GrowthBook. It also runs each assignment query, but saves a failing one with its error: the result then says which queries failed, to fix with update_data_source. Call get_data_sources first so you don't create a duplicate, and get_projects for project IDs. The password is stored encrypted and never returned, but it is part of this call's arguments, so use a dedicated read-only database user. Connection settings can't be changed through the API afterwards (GrowthBook UI only). Other warehouse types are set up in the GrowthBook UI. If the organization requires approval for data source changes, the result says it is held for approval and nothing exists until a person approves it.",
       inputSchema: z
         .object({
           name: z.string().min(1),
@@ -290,6 +317,7 @@ export function registerDataSourceTools({
       },
     },
     async (args) => {
+      const secrets = [args.connection.password, args.connection.clientKey];
       try {
         const res = await fetchWithRateLimit(
           `${baseApiUrl}/api/v1/data-sources`,
@@ -299,20 +327,22 @@ export function registerDataSourceTools({
             body: JSON.stringify(args),
           },
         );
-        return await dataSourceWriteResult(
+        const result = await dataSourceWriteResult(
           res,
           "created",
           `Creating data source '${args.name}'`,
         );
+        // A saved query's warehouse error text is shown too: scrub it as well.
+        for (const c of result.content) c.text = scrubSecrets(c.text, secrets);
+        return result;
       } catch (error) {
         throw new Error(
-          scrubSecret(
+          scrubSecrets(
             formatApiError(error, `creating data source '${args.name}'`, [
               "GrowthBook connects from its own servers: the host must accept connections from GrowthBook (allow-list its IPs if the database is firewalled).",
               "Check the database user's credentials and whether the server requires SSL (ssl: true).",
-              "Each assignment query is run before saving: check the SQL and that the user can read its tables.",
             ]),
-            args.connection.password,
+            secrets,
           ),
         );
       }
@@ -324,10 +354,15 @@ export function registerDataSourceTools({
     {
       title: "Update Data Source",
       description:
-        "Given a data source ID (from get_data_sources), updates its name, description, projects, event tracker, identifier types or queries. Fields left out keep their values, but each list you send REPLACES the stored list: call get_data_sources with the datasourceId first and resend every entry to keep (assignment queries with their id). GrowthBook runs each assignment query before saving. Connection settings (host, credentials) can't be changed through the API (GrowthBook UI only). If the organization requires approval for data source changes, the result says it is held for approval.",
+        "Given a data source ID (from get_data_sources), updates its name, description, projects, event tracker, identifier types or queries. Fields left out keep their values, but each list you send REPLACES the stored list: call get_data_sources with the datasourceId first and resend every entry to keep (assignment queries with their id). Don't retry a call blindly: a query sent without an id gets a new id each time. GrowthBook runs each assignment query and saves a failing one with its error, which the result shows. Connection settings (host, credentials) can't be changed through the API (GrowthBook UI only). If the organization requires approval for data source changes, the result says it is held for approval.",
       inputSchema: z
         .object({
-          dataSourceId: z.string().min(1),
+          dataSourceId: z
+            .string()
+            .min(1)
+            .refine((id) => id !== "." && id !== "..", {
+              message: "Not a data source id",
+            }),
           name: z.string().min(1).optional(),
           description: z.string().max(10000).optional(),
           projectIds: z.array(z.string()).optional(),
@@ -336,11 +371,23 @@ export function registerDataSourceTools({
           assignmentQueries: z.array(updateAssignmentQuerySchema).optional(),
           identifierJoinQueries: identifierJoinQueriesSchema.optional(),
         })
-        .strict(),
+        .strict()
+        .superRefine((value, ctx) => {
+          value.assignmentQueries?.forEach((q, i) => {
+            if (!q.id && !q.identifierTypes?.length) {
+              ctx.addIssue({
+                code: "custom",
+                path: ["assignmentQueries", i, "identifierTypes"],
+                message: "A new assignment query (no id) needs identifierTypes",
+              });
+            }
+          });
+        }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
-        idempotentHint: true,
+        // A query sent without an id gets a fresh id on every call.
+        idempotentHint: false,
       },
     },
     async ({ dataSourceId, ...changes }) => {
@@ -372,7 +419,6 @@ export function registerDataSourceTools({
         throw new Error(
           formatApiError(error, `updating data source '${dataSourceId}'`, [
             "Use get_data_sources to check the id and see the current queries.",
-            "Each assignment query is run before saving: check the SQL.",
           ]),
         );
       }

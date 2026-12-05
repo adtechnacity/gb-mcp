@@ -116,9 +116,10 @@ describe("create_data_source", () => {
   it("is a non-destructive write tool", async () => {
     const tools = await registerWith(vi.fn());
     const tool = tools.find((t) => t.name === "create_data_source");
-    expect(tool?.config.annotations).toMatchObject({
+    expect(tool?.config.annotations).toEqual({
       readOnlyHint: false,
       destructiveHint: false,
+      idempotentHint: false,
     });
   });
 
@@ -218,9 +219,11 @@ describe("update_data_source", () => {
   it("is flagged destructive, since its lists replace the stored ones", async () => {
     const tools = await registerWith(vi.fn());
     const tool = tools.find((t) => t.name === "update_data_source");
-    expect(tool?.config.annotations).toMatchObject({
+    // Not idempotent: a query sent without an id gets a new id on every call.
+    expect(tool?.config.annotations).toEqual({
       readOnlyHint: false,
       destructiveHint: true,
+      idempotentHint: false,
     });
   });
 
@@ -259,5 +262,182 @@ describe("update_data_source", () => {
       connection: createArgs.connection,
     });
     expect(parsed.success).toBe(false);
+  });
+});
+
+describe("create_data_source input schema", () => {
+  async function createSchema() {
+    const tools = await registerWith(vi.fn());
+    return tools.find((t) => t.name === "create_data_source")!.config
+      .inputSchema;
+  }
+
+  it("defaults the port to 5432", async () => {
+    const { port: _port, ...connection } = createArgs.connection;
+    const parsed = (await createSchema()).safeParse({
+      ...createArgs,
+      connection,
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data.connection.port).toBe(5432);
+  });
+
+  it("rejects unknown connection keys", async () => {
+    const parsed = (await createSchema()).safeParse({
+      ...createArgs,
+      connection: { ...createArgs.connection, pass: "x" },
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("requires at least one identifier type per assignment query", async () => {
+    const parsed = (await createSchema()).safeParse({
+      ...createArgs,
+      assignmentQueries: [
+        { ...createArgs.assignmentQueries[0], identifierTypes: [] },
+      ],
+    });
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe("create_data_source results", () => {
+  it("leads with the failed assignment queries, scrubbed, and points create_fact_table at `datasource`", async () => {
+    const withError = structuredClone(createdDataSource);
+    (withError.dataSource.assignmentQueries[0] as any).error =
+      `relation "experiment_exposures" does not exist (connected with ${PASSWORD})`;
+    const tools = await registerWith(
+      vi.fn(async () =>
+        makeResponse({ ok: true, status: 200, json: withError }),
+      ),
+    );
+    const tool = tools.find((t) => t.name === "create_data_source")!;
+
+    const p = tool.handler(createArgs);
+    await vi.runAllTimersAsync();
+    const text = (await p).content[0].text as string;
+
+    expect(text.split("\n")[0]).toContain(
+      "1 assignment query failed validation",
+    );
+    expect(text).toContain('relation "experiment_exposures" does not exist');
+    expect(text).not.toContain(PASSWORD);
+    expect(text).toContain("create_fact_table (datasource `ds_new123`)");
+  });
+
+  it("reports a 202 with an unreadable body as held, without re-posting", async () => {
+    const fetchSpy = vi.fn(
+      async () =>
+        ({
+          ok: true,
+          status: 202,
+          statusText: "",
+          headers: new Headers({ Location: "/api/v1/confirmations/cnf_x" }),
+          json: async () => {
+            throw new SyntaxError("Unexpected end of JSON input");
+          },
+          text: async () => "",
+        }) as any as Response,
+    );
+    const tools = await registerWith(fetchSpy);
+    const tool = tools.find((t) => t.name === "create_data_source")!;
+
+    const p = tool.handler(createArgs);
+    await vi.runAllTimersAsync();
+    const text = (await p).content[0].text as string;
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(text).toContain("Held for approval");
+    expect(text).toContain("/api/v1/confirmations/cnf_x");
+  });
+});
+
+describe("scrubSecrets", () => {
+  it("redacts the raw, JSON-escaped, double-escaped and URL-encoded forms of every secret", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    const secret = 'p"w\\d/x';
+    const once = JSON.stringify(secret).slice(1, -1);
+    const twice = JSON.stringify(once).slice(1, -1);
+    const text = [
+      secret,
+      once,
+      twice,
+      encodeURIComponent(secret),
+      "KEY-PEM",
+    ].join(" | ");
+
+    expect(scrubSecrets(text, [secret, "KEY-PEM"])).toBe(
+      Array(5).fill("[redacted]").join(" | "),
+    );
+  });
+
+  it("does not mangle its own placeholder when a secret is short", async () => {
+    const { scrubSecrets } = await import("../../src/tools/data-sources.js");
+    expect(scrubSecrets("bad d here", ["d"])).toBe(
+      "ba[redacted] [redacted] here",
+    );
+    expect(scrubSecrets("no secrets", [undefined, ""])).toBe("no secrets");
+  });
+});
+
+describe("update_data_source behaviour", () => {
+  async function updateTool(fetchSpy: any = vi.fn()) {
+    const tools = await registerWith(fetchSpy);
+    return tools.find((t) => t.name === "update_data_source")!;
+  }
+
+  it("sends nothing when no field changes", async () => {
+    const fetchSpy = vi.fn();
+    const tool = await updateTool(fetchSpy);
+    const res = await tool.handler({ dataSourceId: "ds_1" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(res.content[0].text).toContain("Nothing to update");
+  });
+
+  it("requires identifierTypes on a new query (no id), not on a kept one", async () => {
+    const schema = (await updateTool()).config.inputSchema;
+    const base = { dataSourceId: "ds_1" };
+    expect(
+      schema.safeParse({
+        ...base,
+        assignmentQueries: [{ name: "New", sql: "SELECT 1" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      schema.safeParse({
+        ...base,
+        assignmentQueries: [{ id: "exq_1", name: "Kept", sql: "SELECT 1" }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects dot-segment ids that would resolve to another path", async () => {
+    const schema = (await updateTool()).config.inputSchema;
+    expect(schema.safeParse({ dataSourceId: "..", name: "x" }).success).toBe(
+      false,
+    );
+    expect(schema.safeParse({ dataSourceId: ".", name: "x" }).success).toBe(
+      false,
+    );
+  });
+
+  it("surfaces eventForwarderWarning", async () => {
+    const tool = await updateTool(
+      vi.fn(async () =>
+        makeResponse({
+          ok: true,
+          status: 200,
+          json: {
+            ...createdDataSource,
+            eventForwarderWarning: "Forwarder sync failed",
+          },
+        }),
+      ),
+    );
+    const p = tool.handler({ dataSourceId: "ds_new123", name: "Renamed" });
+    await vi.runAllTimersAsync();
+    expect((await p).content[0].text).toContain(
+      "Warning: Forwarder sync failed",
+    );
   });
 });

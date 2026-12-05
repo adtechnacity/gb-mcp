@@ -122,8 +122,10 @@ export function formatDataSources(data: ListDataSourcesResponse): string {
   ].join("\n");
 }
 
-export function formatDataSourceDetail(data: GetDataSourceResponse): string {
-  const ds = data.dataSource;
+export function formatDataSourceDetail(
+  data: GetDataSourceResponse | WriteDataSourceResponse,
+): string {
+  const ds = (data as WriteDataSourceResponse).dataSource;
   if (!ds) return "Data source not found.";
   const lines = [
     `**Data Source: ${ds.name}** (id: \`${ds.id}\`, type: ${ds.type})`,
@@ -144,10 +146,14 @@ export function formatDataSourceDetail(data: GetDataSourceResponse): string {
   if (ds.assignmentQueries?.length) {
     lines.push("", "**Assignment (exposure) queries:**");
     for (const q of ds.assignmentQueries) {
+      const types = q.identifierTypes?.length
+        ? q.identifierTypes
+        : [q.identifierType];
       lines.push(
-        `- **${q.name}** (id: \`${q.id}\`, identifierType: \`${q.identifierType}\`)`,
+        `- **${q.name}** (id: \`${q.id}\`, identifier types: ${types.map((t) => `\`${t}\``).join(", ")})`,
       );
       if (q.description) lines.push(`  ${q.description}`);
+      if (q.error) lines.push(`  **Validation failed:** ${q.error}`);
       if (q.sql) lines.push(...sqlBlock(q.sql));
     }
   }
@@ -171,28 +177,44 @@ export function formatDataSourceWritten(
   data: WriteDataSourceResponse,
   verb: "created" | "updated",
 ): string {
-  const lines = [`Data source ${verb}.`, "", formatDataSourceDetail(data)];
+  // GrowthBook saves an assignment query that fails validation, with its error.
+  const failed = (data.dataSource?.assignmentQueries ?? []).filter(
+    (q) => q.error,
+  );
+  const lines = [
+    failed.length
+      ? `Data source ${verb}, but ${failed.length} assignment ${failed.length === 1 ? "query" : "queries"} failed validation against the warehouse (see "Validation failed" below). Experiments using ${failed.length === 1 ? "it" : "them"} will error until the SQL is fixed with update_data_source.`
+      : `Data source ${verb}.`,
+  ];
+  if (data.eventForwarderWarning) {
+    lines.push(`Warning: ${data.eventForwarderWarning}`);
+  }
+  lines.push("", formatDataSourceDetail(data));
   if (verb === "created" && data.dataSource?.id) {
     lines.push(
       "",
-      `Next: build metrics on it with create_fact_table (datasourceId \`${data.dataSource.id}\`).`,
+      `Next: build metrics on it with create_fact_table (datasource \`${data.dataSource.id}\`).`,
     );
   }
   return lines.join("\n");
 }
 
 export function formatConfirmationHeld(
-  held: ConfirmationHeldResponse,
+  held: ConfirmationHeldResponse | null,
   what: string,
   location: string | null,
   retryAfter: string | null,
 ): string {
-  const lines = [
-    `**Held for approval:** ${what} has not been applied yet.`,
-    held.message,
-    `Confirmation: \`${held.confirmation?.id}\` (status: ${held.confirmation?.status})`,
+  const lines = [`**Held for approval:** ${what} has not been applied yet.`];
+  if (held?.message) lines.push(held.message);
+  if (held?.confirmation) {
+    lines.push(
+      `Confirmation: \`${held.confirmation.id}\` (status: ${held.confirmation.status})`,
+    );
+  }
+  lines.push(
     "A person must approve it in GrowthBook before it takes effect. Do not resend this request: that would queue a second change.",
-  ];
+  );
   if (location) {
     lines.push(
       `Poll \`${location}\`${retryAfter ? ` (retry after ${retryAfter}s)` : ""} to see when it completes.`,
